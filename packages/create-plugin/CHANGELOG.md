@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/TabularisDB/tabularis/compare/create-plugin-v0.5.1...create-plugin-v0.6.0) (2027-01-02)
+
+
+### Features
+
+* **create-plugin:** accept `[` as an identifier quote ([#2206](https://github.com/TabularisDB/tabularis/issues/2206)) ([4ce6f61](https://github.com/TabularisDB/tabularis/commit/4ce6f61a05cd901bc16921fdb147608d24705dcf))
+
 ## [0.5.1](https://github.com/TabularisDB/tabularis/compare/create-plugin-v0.5.0...create-plugin-v0.5.1) (2026-12-18)
 
 
