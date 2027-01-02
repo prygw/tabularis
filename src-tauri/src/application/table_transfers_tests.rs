@@ -609,17 +609,44 @@ mod preview {
     }
 
     #[test]
+    fn reads_the_constraints_of_a_mysql_table() {
+        let ddl = "CREATE TABLE `t` (\n  `a` int DEFAULT NULL COMMENT 'CONSTRAINT `x`',\n  \
+                   KEY `k` (`a`),\n  CONSTRAINT `f``k` FOREIGN KEY (`a`) REFERENCES `p` (`id`),\n  \
+                   CONSTRAINT `c` CHECK ((`a` > 0))\n) ENGINE=InnoDB";
+        let constraints = mysql_constraints(ddl);
+        assert_eq!(
+            constraints,
+            [
+                (
+                    "f`k".to_string(),
+                    "CONSTRAINT `f``k` FOREIGN KEY (`a`) REFERENCES `p` (`id`)".to_string()
+                ),
+                (
+                    "c".to_string(),
+                    "CONSTRAINT `c` CHECK ((`a` > 0))".to_string()
+                ),
+            ]
+        );
+        let foreign = constraints
+            .iter()
+            .map(|(name, sql)| is_foreign_key(name, sql));
+        assert_eq!(foreign.collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
     fn describes_failures() {
         assert_eq!(
-            import_failure("data", Some(12), "syntax error", 500, false),
+            import_failure("data", Some(12), "syntax error", FailedImport::RowsInserted(500)),
             "Import failed in the data section at line 12: syntax error\n500 rows were inserted before the error."
         );
         assert_eq!(
-            import_failure("structure", Some(3), "boom", 0, true),
+            import_failure("structure", Some(3), "boom", FailedImport::TableRemoved),
             "Import failed in the structure section at line 3: boom\nThe table created by this import was removed."
         );
-        assert!(import_failure("", None, "bad file", 0, false)
-            .starts_with("Import failed in the header section: bad file"));
+        assert!(
+            import_failure("", None, "bad file", FailedImport::RowsInserted(0))
+                .starts_with("Import failed in the header section: bad file")
+        );
     }
 }
 
@@ -1522,6 +1549,31 @@ mod sqlite_round_trip {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_a_replace_keeps_the_existing_table() {
+        let fixture = fixture().await;
+        fixture.run("target", "CREATE TABLE items (old TEXT)").await;
+        fixture
+            .run("target", "INSERT INTO items VALUES ('kept')")
+            .await;
+        let path = fixture.long_export(50_000);
+        // Exists while a write transaction is open.
+        let journal = fixture.dir.join("target.sqlite-journal");
+
+        let error = fixture
+            .cancel_import_when(&path, IfTableExists::DropAndRecreate, || async {
+                journal.exists()
+            })
+            .await
+            .unwrap_err();
+
+        assert_eq!(error, "Import cancelled");
+        assert_eq!(
+            fixture.run("target", "SELECT old FROM items").await.rows,
+            vec![vec![serde_json::json!("kept")]]
+        );
+    }
+
     impl Fixture {
         async fn created_table(&self, table: &str) -> CreatedTable {
             let params = self.params("target");
@@ -1639,6 +1691,54 @@ mod sqlite_round_trip {
             )
             .await;
         assert!(tables.rows.is_empty(), "{:?}", tables.rows);
+    }
+
+    #[tokio::test]
+    async fn a_failed_replace_keeps_the_existing_table() {
+        let fixture = fixture().await;
+        fixture.seed().await;
+        let (path, _) = fixture.export(TableSqlContent::StructureAndData).await;
+        fixture.run("target", "CREATE TABLE items (old TEXT)").await;
+        fixture
+            .run("target", "CREATE INDEX items_old ON items (old)")
+            .await;
+        fixture
+            .run("target", "INSERT INTO items VALUES ('kept')")
+            .await;
+
+        let text = fs::read_to_string(&path).unwrap();
+        let last = text.rfind("INSERT INTO").unwrap();
+        let broken = [
+            // The last statement fails, after 1000 rows went in.
+            format!("{}INSERT INTO missing VALUES (1);\n", &text[..last]),
+            // The file ends in the middle of a statement.
+            text[..last + 40].to_string(),
+        ];
+        for broken in broken {
+            let broken_path = fixture.dir.join("broken.sql");
+            fs::write(&broken_path, broken).unwrap();
+            let error = fixture
+                .import(&broken_path, IfTableExists::DropAndRecreate)
+                .await
+                .unwrap_err();
+            assert!(
+                error.starts_with("Import failed in the data section"),
+                "{error}"
+            );
+            assert!(error.ends_with("\nThe existing table was kept."), "{error}");
+            assert_eq!(
+                fixture.run("target", "SELECT old FROM items").await.rows,
+                vec![vec![serde_json::json!("kept")]]
+            );
+            let index = "SELECT name FROM sqlite_master WHERE name = 'items_old'";
+            assert_eq!(fixture.run("target", index).await.rows.len(), 1);
+        }
+
+        fixture
+            .import(&path, IfTableExists::DropAndRecreate)
+            .await
+            .unwrap();
+        assert_eq!(fixture.rows("target").await, fixture.rows("source").await);
     }
 
     #[tokio::test]

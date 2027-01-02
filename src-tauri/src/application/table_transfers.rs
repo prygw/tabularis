@@ -25,11 +25,14 @@ use super::database_transfers::{
 };
 use super::file_transfers::{FileTransferStore, MAX_FILE_TRANSFER_BYTES};
 use super::generic_exports::{export_key, ExportRegistration};
-use crate::drivers::driver_trait::{DatabaseDriver, DriverCapabilities};
+use crate::clipboard_import::{replace_strategy, ReplaceStrategy};
+use crate::drivers::driver_trait::{DatabaseDriver, DriverCapabilities, StatementSource};
 use crate::drivers::sql_syntax::SqlSyntax;
 use crate::dump_utils::DumpDialect;
 use crate::export::{ExportCancellationState, ProgressEmitter, DEFAULT_PROGRESS_INTERVAL};
-use crate::models::{ColumnDefinition, ConnectionParams, DatabaseSelection, TableColumn};
+use crate::models::{
+    ColumnDefinition, ConnectionParams, DatabaseSelection, QueryResult, TableColumn,
+};
 use crate::runtime::RuntimeContext;
 use crate::table_sql::{
     end_marker, render_insert, section_marker, terminate_statements, unqualify_ddl, SqlScanRules,
@@ -1153,7 +1156,7 @@ pub async fn import_table(
     };
     let runtime_for_task = runtime.clone();
     let connection_for_task = connection_id.clone();
-    let created = CreatedTableSlot::default();
+    let created = ImportUndoSlot::default();
     let created_for_task = created.clone();
     let task = crate::application::access_control::spawn_in_tenant_scope(async move {
         let _claimed = claimed;
@@ -1177,34 +1180,45 @@ pub async fn import_table(
     let result = task.await;
     registration.complete();
     // Cancelling aborts the task, so it never reaches its own cleanup: a
-    // table this import created is removed here instead. A table that
-    // existed before the import is never armed, so it stays.
+    // table this import created is removed here instead, and one it moved
+    // out of the way gets its name back. A table that existed before the
+    // import and wasn't moved is never armed, so it stays.
     let cancelled = matches!(&result, Err(error) if error.is_cancelled());
     if cancelled {
-        if let Some(table) = created.take() {
-            if !table.remove().await {
+        match created.take() {
+            Some(ImportUndo::Remove(table)) if !table.remove().await => {
                 return Err(format!(
                     "Import cancelled. The table \"{}\" created by this import could not be removed.",
                     table.table
                 ));
             }
+            Some(ImportUndo::Restore(aside)) => aside
+                .restore()
+                .await
+                .map_err(|error| format!("Import cancelled. {error}"))?,
+            _ => {}
         }
     }
     database_transfers::join_job(result, "Import")
 }
 
-/// The table an import is creating, kept outside the import task so a
-/// cancelled import can still remove it. Armed just before the structure
-/// section runs, cleared once the import ends on its own.
+/// How to undo an import, kept outside the import task so a cancelled import
+/// can still do it. Armed just before the structure section runs or the
+/// existing table moves, cleared once the import ends on its own.
 #[derive(Clone, Default)]
-struct CreatedTableSlot(Arc<std::sync::Mutex<Option<CreatedTable>>>);
+struct ImportUndoSlot(Arc<std::sync::Mutex<Option<ImportUndo>>>);
 
-impl CreatedTableSlot {
-    fn arm(&self, table: CreatedTable) {
-        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = Some(table);
+enum ImportUndo {
+    Remove(CreatedTable),
+    Restore(AsideTable),
+}
+
+impl ImportUndoSlot {
+    fn arm(&self, undo: ImportUndo) {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = Some(undo);
     }
 
-    fn take(&self) -> Option<CreatedTable> {
+    fn take(&self) -> Option<ImportUndo> {
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1270,7 +1284,7 @@ async fn run_table_import(
     params: &ConnectionParams,
     driver: &str,
     options: &TableImportOptions,
-    created_table: &CreatedTableSlot,
+    undo: &ImportUndoSlot,
 ) -> Result<TableImportResult, String> {
     let file =
         File::open(path).map_err(|error| format!("Failed to open {}: {error}", path.display()))?;
@@ -1301,102 +1315,436 @@ async fn run_table_import(
         connection_id,
     };
     progress.emit(0, "Starting import...".to_string(), false);
+    let rules = SqlScanRules::new(&SqlSyntax::resolve(capabilities), &dialect);
+    let mut run = ImportRun {
+        statements: TableSqlReader::new(reader, rules),
+        progress,
+        run_structure: plan.run_structure,
+        section: String::new(),
+        line: None,
+        executed: 0,
+        rows: 0,
+    };
+    let mut aside = None;
     if plan.drop_first {
         let drop_sql = drop_table_sql(&drv, params, &dialect, capabilities, table, schema).await;
-        drv.execute_query(params, &drop_sql, None, 1, schema)
-            .await
-            .map_err(|error| format!("Could not drop the existing table \"{table}\": {error}"))?;
-    }
-
-    let rules = SqlScanRules::new(&SqlSyntax::resolve(capabilities), &dialect);
-    let mut statements = TableSqlReader::new(reader, rules);
-    let mut section = String::new();
-    let mut created = false;
-    let mut executed: u64 = 0;
-    let mut rows: u64 = 0;
-    loop {
-        let item = match statements.next_item() {
-            Ok(Some(item)) => item,
-            Ok(None) => break,
-            Err(error) => {
-                created_table.take();
-                let removed = created
-                    && remove_created_table(&drv, params, &dialect, capabilities, table, schema)
-                        .await;
-                return Err(import_failure(&section, None, &error, rows, removed));
+        let drop_failed =
+            |error: String| format!("Could not drop the existing table \"{table}\": {error}");
+        let strategy = replace_strategy(drv.as_ref(), params, schema).await;
+        if matches!(strategy, ReplaceStrategy::Transaction) {
+            let mut replacing = ReplacingRun {
+                drop_sql: Some(drop_sql),
+                dropped: false,
+                run,
+            };
+            let result = drv
+                .execute_source_in_transaction(params, &mut replacing, schema)
+                .await;
+            let ReplacingRun { dropped, run, .. } = replacing;
+            return match result {
+                Ok(()) => Ok(run.finish(header.table)),
+                Err(error) if !dropped => Err(drop_failed(error)),
+                Err(error) => Err(run.failure(&error, FailedImport::TableKept)),
+            };
+        }
+        if matches!(strategy, ReplaceStrategy::Rename) {
+            aside = AsideTable::plan(&drv, params, &dialect, table, schema).await?;
+        }
+        match &aside {
+            Some(aside) => {
+                undo.arm(ImportUndo::Restore(aside.clone()));
+                if let Err(error) = aside.move_away().await {
+                    undo.take();
+                    let outcome = aside.after_failure().await;
+                    return Err(format!("{}\n{outcome}", drop_failed(error)));
+                }
             }
-        };
-        match item {
-            TableSqlItem::Section(name) => {
-                section = name;
-                progress.emit(executed, format!("Importing {section}"), false);
-            }
-            TableSqlItem::Statement { sql, line } => {
-                if section == SECTION_STRUCTURE && !plan.run_structure {
-                    continue;
-                }
-                if section == SECTION_STRUCTURE && !created_table.is_armed() {
-                    created_table.arm(CreatedTable {
-                        drv: drv.clone(),
-                        params: params.clone(),
-                        dialect: dialect.clone(),
-                        capabilities: capabilities.clone(),
-                        table: table.to_string(),
-                        schema: schema.map(str::to_string),
-                    });
-                }
-                match drv.execute_query(params, &sql, None, 1, schema).await {
-                    Ok(result) => {
-                        executed += 1;
-                        if section == SECTION_DATA {
-                            rows += result.affected_rows;
-                        } else if section == SECTION_STRUCTURE {
-                            created = true;
-                        }
-                        if executed as usize % IMPORT_PROGRESS_INTERVAL == 0 {
-                            progress.emit(
-                                executed,
-                                format!("Importing {section}: {rows} rows"),
-                                false,
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        created_table.take();
-                        let removed = created
-                            && remove_created_table(
-                                &drv,
-                                params,
-                                &dialect,
-                                capabilities,
-                                table,
-                                schema,
-                            )
-                            .await;
-                        return Err(import_failure(&section, Some(line), &error, rows, removed));
-                    }
-                }
+            None => {
+                drv.execute_query(params, &drop_sql, None, 1, schema)
+                    .await
+                    .map_err(drop_failed)?;
             }
         }
     }
-    created_table.take();
-    progress.emit(executed, "Import completed".to_string(), true);
-    Ok(TableImportResult {
-        table: header.table,
-        statements: executed,
-        rows,
-    })
+
+    let mut created = false;
+    let failed = loop {
+        let sql = match run.next_statement() {
+            Ok(Some(sql)) => sql,
+            Ok(None) => break None,
+            Err(error) => break Some(error),
+        };
+        if run.section == SECTION_STRUCTURE && !undo.is_armed() {
+            undo.arm(ImportUndo::Remove(CreatedTable {
+                drv: drv.clone(),
+                params: params.clone(),
+                dialect: dialect.clone(),
+                capabilities: capabilities.clone(),
+                table: table.to_string(),
+                schema: schema.map(str::to_string),
+            }));
+        }
+        match drv.execute_query(params, &sql, None, 1, schema).await {
+            Ok(result) => {
+                created |= run.section == SECTION_STRUCTURE;
+                run.applied(result);
+            }
+            Err(error) => break Some(error),
+        }
+    };
+    undo.take();
+    if let Some(error) = failed {
+        let outcome = match &aside {
+            Some(aside) => aside.after_failure().await,
+            None if created
+                && remove_created_table(&drv, params, &dialect, capabilities, table, schema)
+                    .await =>
+            {
+                FailedImport::TableRemoved
+            }
+            None => FailedImport::RowsInserted(run.rows),
+        };
+        return Err(run.failure(&error, outcome));
+    }
+    if let Some(aside) = &aside {
+        if let Err(error) = aside.discard().await {
+            let outcome = aside.after_failure().await;
+            return Err(format!(
+                "Could not drop the existing table \"{table}\": {error}\n{outcome}"
+            ));
+        }
+    }
+    Ok(run.finish(header.table))
+}
+
+/// The statements of the file an import runs, and how far it got.
+struct ImportRun<'a> {
+    statements: TableSqlReader<BufReader<File>>,
+    progress: ImportReporter<'a>,
+    run_structure: bool,
+    section: String,
+    /// Where the statement handed out last starts.
+    line: Option<usize>,
+    executed: u64,
+    rows: u64,
+}
+
+impl ImportRun<'_> {
+    fn finish(self, table: String) -> TableImportResult {
+        self.progress
+            .emit(self.executed, "Import completed".to_string(), true);
+        TableImportResult {
+            table,
+            statements: self.executed,
+            rows: self.rows,
+        }
+    }
+
+    fn failure(&self, error: &str, outcome: FailedImport) -> String {
+        import_failure(&self.section, self.line, error, outcome)
+    }
+}
+
+impl StatementSource for ImportRun<'_> {
+    fn next_statement(&mut self) -> Result<Option<String>, String> {
+        self.line = None;
+        while let Some(item) = self.statements.next_item()? {
+            match item {
+                TableSqlItem::Section(name) => {
+                    self.section = name;
+                    let operation = format!("Importing {}", self.section);
+                    self.progress.emit(self.executed, operation, false);
+                }
+                TableSqlItem::Statement { .. }
+                    if self.section == SECTION_STRUCTURE && !self.run_structure => {}
+                TableSqlItem::Statement { sql, line } => {
+                    self.line = Some(line);
+                    return Ok(Some(sql));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn applied(&mut self, result: QueryResult) {
+        self.executed += 1;
+        if self.section == SECTION_DATA {
+            self.rows += result.affected_rows;
+        }
+        if self.executed as usize % IMPORT_PROGRESS_INTERVAL == 0 {
+            let operation = format!("Importing {}: {} rows", self.section, self.rows);
+            self.progress.emit(self.executed, operation, false);
+        }
+    }
+}
+
+/// An import that drops the existing table in the same transaction.
+struct ReplacingRun<'a> {
+    drop_sql: Option<String>,
+    dropped: bool,
+    run: ImportRun<'a>,
+}
+
+impl StatementSource for ReplacingRun<'_> {
+    fn next_statement(&mut self) -> Result<Option<String>, String> {
+        match self.drop_sql.take() {
+            Some(sql) => Ok(Some(sql)),
+            None => self.run.next_statement(),
+        }
+    }
+
+    fn applied(&mut self, result: QueryResult) {
+        if self.dropped {
+            self.run.applied(result);
+        }
+        self.dropped = true;
+    }
+}
+
+/// The MySQL table an import replaces, under another name until the import is
+/// through: MySQL can't roll back a `DROP TABLE`.
+#[derive(Clone)]
+struct AsideTable {
+    drv: Arc<dyn DatabaseDriver>,
+    params: ConnectionParams,
+    schema: Option<String>,
+    table: String,
+    aside: String,
+    table_ref: String,
+    aside_ref: String,
+    /// Its foreign keys and checks: their names and definitions.
+    constraints: Vec<(String, String)>,
+    /// Held while the table moves. A move outlives a cancelled import, so
+    /// restoring has to wait for it.
+    moving: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl AsideTable {
+    /// `None` if a foreign key of another table points here. The server
+    /// refuses to drop such a table, and should do so before the import.
+    async fn plan(
+        drv: &Arc<dyn DatabaseDriver>,
+        params: &ConnectionParams,
+        dialect: &DumpDialect,
+        table: &str,
+        schema: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let literal = |text: &str| format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"));
+        let database = schema.map_or_else(|| "DATABASE()".to_string(), literal);
+        let name = literal(table);
+        let references = format!(
+            "SELECT 1 FROM information_schema.KEY_COLUMN_USAGE \
+             WHERE REFERENCED_TABLE_SCHEMA = {database} AND REFERENCED_TABLE_NAME = {name} \
+             AND NOT (TABLE_SCHEMA = {database} AND TABLE_NAME = {name}) LIMIT 1"
+        );
+        let references = drv
+            .execute_query(params, &references, None, 1, schema)
+            .await?;
+        if !references.rows.is_empty() {
+            return Ok(None);
+        }
+        let aside = format!("tabularis_old_{}", Uuid::new_v4().simple());
+        let mut planned = Self {
+            drv: drv.clone(),
+            params: params.clone(),
+            schema: schema.map(str::to_string),
+            table: table.to_string(),
+            table_ref: dialect.table_ref(schema, table),
+            aside_ref: dialect.table_ref(schema, &aside),
+            aside,
+            constraints: Vec::new(),
+            moving: Arc::default(),
+        };
+        planned.constraints = planned.read_constraints(&planned.table_ref).await?;
+        Ok(Some(planned))
+    }
+
+    async fn run(&self, sql: &str) -> Result<QueryResult, String> {
+        self.drv
+            .execute_query(&self.params, sql, None, 1, self.schema.as_deref())
+            .await
+    }
+
+    async fn read_constraints(&self, table_ref: &str) -> Result<Vec<(String, String)>, String> {
+        let result = self.run(&format!("SHOW CREATE TABLE {table_ref}")).await?;
+        let ddl = result
+            .rows
+            .first()
+            .and_then(|row| row.get(1))
+            .and_then(|ddl| ddl.as_str())
+            .ok_or("The server did not return the definition of the table")?;
+        Ok(mysql_constraints(ddl))
+    }
+
+    /// Renames the table. The names of foreign keys and checks are unique in
+    /// a database, so the ones the server didn't rename along with the table
+    /// are dropped to let the new table have them.
+    async fn move_away(&self) -> Result<(), String> {
+        let this = self.clone();
+        let guard = self.moving.clone().lock_owned().await;
+        super::access_control::spawn_in_tenant_scope(async move {
+            let _guard = guard;
+            this.run(&format!(
+                "RENAME TABLE {} TO {}",
+                this.table_ref, this.aside_ref
+            ))
+            .await?;
+            let drops: Vec<String> = this
+                .read_constraints(&this.aside_ref)
+                .await?
+                .iter()
+                .filter(|(name, _)| this.constraints.iter().any(|(before, _)| before == name))
+                .map(|(name, definition)| {
+                    let kind = if is_foreign_key(name, definition) {
+                        "FOREIGN KEY"
+                    } else {
+                        "CONSTRAINT"
+                    };
+                    format!("DROP {kind} {}", quote_mysql(name))
+                })
+                .collect();
+            if !drops.is_empty() {
+                this.run(&format!(
+                    "ALTER TABLE {} {}",
+                    this.aside_ref,
+                    drops.join(", ")
+                ))
+                .await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    /// Drops the new table, if there is one, and puts the old one back.
+    async fn restore(&self) -> Result<(), String> {
+        let _guard = self.moving.lock().await;
+        let stranded = |error: String| {
+            format!(
+                "The existing table could not be put back and is now \"{}\": {error}",
+                self.aside
+            )
+        };
+        let tables = self
+            .drv
+            .get_tables(&self.params, self.schema.as_deref())
+            .await
+            .map_err(stranded)?;
+        if tables.iter().all(|existing| existing.name != self.aside) {
+            return Ok(());
+        }
+        if tables.iter().any(|existing| existing.name == self.table) {
+            self.run(&format!("DROP TABLE {}", self.table_ref))
+                .await
+                .map_err(stranded)?;
+        }
+        self.run(&format!(
+            "RENAME TABLE {} TO {}",
+            self.aside_ref, self.table_ref
+        ))
+        .await
+        .map_err(stranded)?;
+        let unconstrained = |error: String| {
+            format!("The existing table was kept, but without its foreign keys and checks: {error}")
+        };
+        let present = self
+            .read_constraints(&self.table_ref)
+            .await
+            .map_err(unconstrained)?;
+        let adds: Vec<String> = self
+            .constraints
+            .iter()
+            .filter(|(name, _)| present.iter().all(|(other, _)| other != name))
+            .map(|(_, definition)| format!("ADD {definition}"))
+            .collect();
+        if !adds.is_empty() {
+            self.run(&format!(
+                "ALTER TABLE {} {}",
+                self.table_ref,
+                adds.join(", ")
+            ))
+            .await
+            .map_err(unconstrained)?;
+        }
+        Ok(())
+    }
+
+    async fn after_failure(&self) -> FailedImport {
+        match self.restore().await {
+            Ok(()) => FailedImport::TableKept,
+            Err(error) => FailedImport::NotRestored(error),
+        }
+    }
+
+    /// Drops the old table once the new one is complete.
+    async fn discard(&self) -> Result<(), String> {
+        self.run(&format!("DROP TABLE {}", self.aside_ref))
+            .await
+            .map(|_| ())
+    }
+}
+
+fn quote_mysql(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+fn is_foreign_key(name: &str, definition: &str) -> bool {
+    definition.starts_with(&format!("CONSTRAINT {} FOREIGN KEY", quote_mysql(name)))
+}
+
+/// The named constraints in the output of `SHOW CREATE TABLE`, which has each
+/// on a line of its own: their names and definitions.
+pub(crate) fn mysql_constraints(ddl: &str) -> Vec<(String, String)> {
+    ddl.lines()
+        .filter_map(|line| {
+            let definition = line.trim().trim_end_matches(',');
+            let quoted = definition.strip_prefix("CONSTRAINT `")?;
+            let mut name = String::new();
+            let mut chars = quoted.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '`' && chars.next_if_eq(&'`').is_none() {
+                    return Some((name, definition.to_string()));
+                }
+                name.push(c);
+            }
+            None
+        })
+        .collect()
+}
+
+/// What a failed import leaves behind.
+pub(crate) enum FailedImport {
+    /// The table it was replacing.
+    TableKept,
+    /// The table it was replacing, not as it was before.
+    NotRestored(String),
+    /// Nothing: the table it created is gone again.
+    TableRemoved,
+    /// The rows inserted before the error.
+    RowsInserted(u64),
+}
+
+impl std::fmt::Display for FailedImport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TableKept => f.write_str("The existing table was kept."),
+            Self::NotRestored(error) => f.write_str(error),
+            Self::TableRemoved => f.write_str("The table created by this import was removed."),
+            Self::RowsInserted(rows) => {
+                write!(f, "{rows} rows were inserted before the error.")
+            }
+        }
+    }
 }
 
 /// The error an import reports: the section, the line in the file, the
-/// driver's message, the rows inserted so far and whether the table this
-/// import created was removed again.
+/// driver's message and what the import leaves behind.
 pub(crate) fn import_failure(
     section: &str,
     line: Option<usize>,
     error: &str,
-    rows: u64,
-    removed: bool,
+    outcome: FailedImport,
 ) -> String {
     let section = if section.is_empty() {
         "header"
@@ -1406,11 +1754,6 @@ pub(crate) fn import_failure(
     let location = match line {
         Some(line) => format!(" at line {line}"),
         None => String::new(),
-    };
-    let outcome = if removed {
-        "The table created by this import was removed.".to_string()
-    } else {
-        format!("{rows} rows were inserted before the error.")
     };
     format!("Import failed in the {section} section{location}: {error}\n{outcome}")
 }

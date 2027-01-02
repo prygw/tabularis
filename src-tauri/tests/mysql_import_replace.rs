@@ -14,13 +14,20 @@ use std::net::IpAddr;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
+use tabularis_lib::application::database_transfers::DumpCancellationState;
+use tabularis_lib::application::table_transfers::{
+    cancel_table_import, export_table, import_table, IfTableExists, TableExportDestination,
+    TableExportOptions, TableImportOptions, TableImportResult, TableImportSource,
+};
 use tabularis_lib::clipboard_import::{
     import_with_runtime, ClipboardImportRequest, ClipboardImportResult,
 };
 use tabularis_lib::drivers::mysql::MysqlDriver;
+use tabularis_lib::export::ExportCancellationState;
 use tabularis_lib::models::{ConnectionParams, DatabaseSelection};
-use tabularis_lib::pool_manager::close_pool;
+use tabularis_lib::pool_manager::{close_pool, close_pool_with_id};
 use tabularis_lib::runtime::{events, paths, secrets, RuntimeContext};
+use tabularis_lib::table_sql::TableSqlContent;
 
 fn required_env(suffix: &str) -> String {
     let key = format!("TABULARIS_TEST_MYSQL{suffix}");
@@ -89,18 +96,10 @@ impl secrets::RuntimeSecrets for NoSecrets {
     }
 }
 
-/// Replaces `table` with one that has an INTEGER `id` and holds `ids`.
-async fn replace(
-    params: &ConnectionParams,
-    table: &str,
-    ids: &[&str],
-) -> Result<ClipboardImportResult, String> {
-    let dir = tempfile::tempdir().unwrap();
+/// A runtime whose only saved connection, `c1`, has `params`.
+fn runtime(dir: &std::path::Path, params: &ConnectionParams) -> RuntimeContext {
     let runtime = RuntimeContext::new(
-        Arc::new(paths::FixedRuntimePaths::new(
-            dir.path().into(),
-            dir.path().into(),
-        )),
+        Arc::new(paths::FixedRuntimePaths::new(dir.into(), dir.into())),
         Arc::new(events::NoopRuntimeEvents),
         Arc::new(NoSecrets),
     );
@@ -109,6 +108,17 @@ async fn replace(
         serde_json::json!([{"id": "c1", "name": "Import", "params": params}]).to_string(),
     )
     .unwrap();
+    runtime
+}
+
+/// Replaces `table` with one that has an INTEGER `id` and holds `ids`.
+async fn replace(
+    params: &ConnectionParams,
+    table: &str,
+    ids: &[&str],
+) -> Result<ClipboardImportResult, String> {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime(dir.path(), params);
     let request: ClipboardImportRequest = serde_json::from_value(serde_json::json!({
         "connection_id": "c1",
         "table_name": table,
@@ -204,6 +214,170 @@ async fn a_failed_replace_keeps_the_existing_table() {
     .await;
 
     close_pool(&params).await;
+    execute(&mut connection, &format!("DROP DATABASE `{database}`")).await;
+    connection.close().await.unwrap();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+async fn definition(connection: &mut MySqlConnection, database: &str, table: &str) -> String {
+    use sqlx::Row;
+    let sql = format!("SHOW CREATE TABLE `{database}`.`{table}`");
+    let row = connection.fetch_one(sqlx::raw_sql(&sql)).await.unwrap();
+    row.get(1)
+}
+
+/// The lines of a table definition in a fixed order: constraints that were
+/// dropped and added again move to the end.
+fn sorted(definition: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = definition
+        .lines()
+        .map(|line| line.trim_end_matches(','))
+        .collect();
+    lines.sort_unstable();
+    lines
+}
+
+/// "Import table from SQL" with "Drop and recreate". The names of foreign keys
+/// and checks are unique in a database, so the old and the new table can't
+/// both have them.
+#[tokio::test]
+#[ignore = "needs a disposable MySQL server, see the module docs"]
+async fn a_failed_import_from_sql_keeps_the_existing_table() {
+    let database = format!("tabularis_replace_{}", uuid::Uuid::new_v4().simple());
+    let (mut connection, params) = connect(&database).await;
+    tabularis_lib::drivers::registry::register_driver(MysqlDriver::new()).await;
+    execute(&mut connection, &format!("CREATE DATABASE `{database}`")).await;
+
+    let outcome = AssertUnwindSafe(async {
+        execute(
+            &mut connection,
+            &format!(
+                "USE `{database}`; \
+                 CREATE TABLE parent (id INT PRIMARY KEY); \
+                 INSERT INTO parent VALUES (1); \
+                 CREATE TABLE items (id INT PRIMARY KEY, up INT, a INT DEFAULT 1, b INT DEFAULT 1, \
+                 CONSTRAINT `items``up` FOREIGN KEY (up) REFERENCES items (id) ON DELETE CASCADE, \
+                 CONSTRAINT items_a FOREIGN KEY (a) REFERENCES parent (id), \
+                 FOREIGN KEY (b) REFERENCES parent (id), \
+                 CONSTRAINT items_check CHECK (id > 0), CHECK (a > 0)); \
+                 INSERT INTO items (id, up) VALUES (1, NULL), (2, 1)"
+            ),
+        )
+        .await;
+        let all = ["items", "parent"];
+        let before = definition(&mut connection, &database, "items").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime(dir.path(), &params);
+        let export = |table: &str| {
+            let path = dir.path().join(format!("{table}.sql"));
+            let options = TableExportOptions {
+                table: table.to_string(),
+                content: TableSqlContent::StructureAndData,
+                schema: None,
+                database: None,
+            };
+            let runtime = &runtime;
+            async move {
+                export_table(
+                    runtime,
+                    &ExportCancellationState::default(),
+                    None,
+                    "c1".to_string(),
+                    options,
+                    TableExportDestination::ServerPath(path.clone()),
+                )
+                .await
+                .expect("export");
+                std::fs::read_to_string(path).unwrap()
+            }
+        };
+        let file = export("items").await;
+        let parent = export("parent").await;
+        let state = DumpCancellationState::default();
+        let import = |sql: String| {
+            let path = dir.path().join("import.sql");
+            std::fs::write(&path, sql).unwrap();
+            import_table(
+                &runtime,
+                &state,
+                None,
+                "c1".to_string(),
+                TableImportSource::ServerPath(path),
+                TableImportOptions {
+                    if_exists: IfTableExists::DropAndRecreate,
+                    schema: None,
+                    database: None,
+                },
+            )
+        };
+        execute(&mut connection, "INSERT INTO items (id, up) VALUES (3, 1)").await;
+
+        let with_last = |sql: &str| file.replace("-- @end", &format!("{sql};\n-- @end"));
+        let broken = [
+            // Fails in the data, after rows went in.
+            with_last("INSERT INTO items (id) VALUES (1)"),
+            // Fails before there is a new table.
+            file.replace("CREATE TABLE", "CREATE TABEL"),
+        ];
+        for broken in broken {
+            assert_ne!(broken, file);
+            let error = import(broken).await.unwrap_err();
+            assert!(error.ends_with("\nThe existing table was kept."), "{error}");
+            assert_eq!(tables(&mut connection, &database).await, all);
+            assert_eq!(ids(&mut connection, &database, "items").await, [1, 2, 3]);
+            let after = definition(&mut connection, &database, "items").await;
+            assert_eq!(sorted(&after), sorted(&before));
+        }
+
+        // Cancelled in the last statement.
+        let cancel = async {
+            let sql = "SELECT COUNT(*) FROM information_schema.processlist \
+                       WHERE db = DATABASE() AND info LIKE 'INSERT INTO items (id) SELECT SLEEP%'";
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while sqlx::query_scalar::<_, i64>(sql)
+                    .fetch_one(&mut connection)
+                    .await
+                    .unwrap()
+                    == 0
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the import never reached the slow statement");
+            cancel_table_import(&state, None, "c1").expect("cancel");
+        };
+        let slow = with_last("INSERT INTO items (id) SELECT SLEEP(5) + 9");
+        let (cancelled, ()) = tokio::join!(import(slow), cancel);
+        assert_eq!(cancelled.unwrap_err(), "Import cancelled");
+        assert_eq!(tables(&mut connection, &database).await, all);
+        assert_eq!(ids(&mut connection, &database, "items").await, [1, 2, 3]);
+        let after = definition(&mut connection, &database, "items").await;
+        assert_eq!(sorted(&after), sorted(&before));
+
+        // A table that can't be dropped, because a foreign key points to it.
+        let error = import(parent).await.unwrap_err();
+        assert!(
+            error.starts_with("Could not drop the existing table \"parent\""),
+            "{error}"
+        );
+        assert_eq!(tables(&mut connection, &database).await, all);
+        assert_eq!(ids(&mut connection, &database, "parent").await, [1]);
+
+        let result: TableImportResult = import(file.clone()).await.unwrap();
+        assert_eq!(result.rows, 2);
+        assert_eq!(tables(&mut connection, &database).await, all);
+        assert_eq!(ids(&mut connection, &database, "items").await, [1, 2]);
+        let after = definition(&mut connection, &database, "items").await;
+        assert_eq!(sorted(&after), sorted(&before));
+    })
+    .catch_unwind()
+    .await;
+
+    close_pool_with_id(&params, Some("c1")).await;
     execute(&mut connection, &format!("DROP DATABASE `{database}`")).await;
     connection.close().await.unwrap();
     if let Err(panic) = outcome {

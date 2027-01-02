@@ -1114,13 +1114,27 @@ pub async fn execute_in_transaction(
     params: &ConnectionParams,
     queries: &[String],
 ) -> Result<Vec<crate::models::QueryResult>, String> {
+    let mut source = QueryList::new(queries);
+    execute_source_in_transaction(params, &mut source).await?;
+    Ok(source.results)
+}
+
+/// [`execute_in_transaction`] for statements read while the transaction runs.
+pub async fn execute_source_in_transaction(
+    params: &ConnectionParams,
+    source: &mut dyn StatementSource,
+) -> Result<(), String> {
     let mut run = acquire_sqlite_run(params).await?;
     run.exec_within_query_timeout(params, "BEGIN", None, 1)
         .await??;
-    let mut results = Vec::with_capacity(queries.len());
-    for query in queries {
-        match run.exec_within_query_timeout(params, query, None, 1).await {
-            Ok(Ok(result)) => results.push(result),
+    loop {
+        let outcome = match source.next_statement() {
+            Ok(Some(query)) => run.exec_within_query_timeout(params, &query, None, 1).await,
+            Ok(None) => break,
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Ok(Ok(result)) => source.applied(result),
             Ok(Err(error)) | Err(error) => {
                 if let Ok(Ok(_)) = run
                     .exec_within_query_timeout(params, "ROLLBACK", None, 1)
@@ -1135,7 +1149,7 @@ pub async fn execute_in_transaction(
     run.exec_within_query_timeout(params, "COMMIT", None, 1)
         .await??;
     run.release().await;
-    Ok(results)
+    Ok(())
 }
 
 /// Runs `queries` sequentially inside a single SQLite transaction on one
@@ -1517,7 +1531,7 @@ pub async fn drop_trigger(params: &ConnectionParams, trigger_name: &str) -> Resu
 // ============================================================
 
 use crate::drivers::driver_trait::{
-    DatabaseDriver, DriverCapabilities, PluginManifest, SqlDialect,
+    DatabaseDriver, DriverCapabilities, PluginManifest, QueryList, SqlDialect, StatementSource,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -1892,6 +1906,15 @@ impl DatabaseDriver for SqliteDriver {
         _schema: Option<&str>,
     ) -> Result<Vec<crate::models::QueryResult>, String> {
         execute_in_transaction(params, queries).await
+    }
+
+    async fn execute_source_in_transaction(
+        &self,
+        params: &crate::models::ConnectionParams,
+        source: &mut dyn StatementSource,
+        _schema: Option<&str>,
+    ) -> Result<(), String> {
+        execute_source_in_transaction(params, source).await
     }
 
     async fn execute_transactional_batch(

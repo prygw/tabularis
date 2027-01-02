@@ -384,7 +384,7 @@ pub async fn import_with_runtime(
 }
 
 /// How "Drop and recreate" swaps the existing table for the imported one.
-enum ReplaceStrategy {
+pub(crate) enum ReplaceStrategy {
     /// `DROP`, `CREATE` and the rows in one transaction.
     Transaction,
     /// The rows go into a new table, which then takes the old one's name.
@@ -393,7 +393,7 @@ enum ReplaceStrategy {
     DropFirst,
 }
 
-async fn replace_strategy(
+pub(crate) async fn replace_strategy(
     drv: &dyn DatabaseDriver,
     params: &crate::models::ConnectionParams,
     schema_ref: Option<&str>,

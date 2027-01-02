@@ -1311,6 +1311,21 @@ pub trait DatabaseDriver: Send + Sync {
         queries: &[String],
         schema: Option<&str>,
     ) -> Result<Vec<QueryResult>, String> {
+        let mut source = QueryList::new(queries);
+        self.execute_source_in_transaction(params, &mut source, schema)
+            .await?;
+        Ok(source.results)
+    }
+
+    /// [`Self::execute_in_transaction`] for statements that are read while
+    /// the transaction runs, such as the ones of a large file. An error from
+    /// `source` rolls back like a failed statement.
+    async fn execute_source_in_transaction(
+        &self,
+        params: &ConnectionParams,
+        source: &mut dyn StatementSource,
+        schema: Option<&str>,
+    ) -> Result<(), String> {
         let session = format!("transaction-{}", uuid::Uuid::new_v4());
         let begin = match self.manifest().capabilities.sql_dialect {
             Some(SqlDialect::Mssql) => "BEGIN TRANSACTION",
@@ -1332,14 +1347,25 @@ pub trait DatabaseDriver: Send + Sync {
                     self.manifest().name
                 ));
             }
-            let mut applied = Vec::with_capacity(queries.len());
-            for query in queries {
-                let error = match self
-                    .execute_query_in_session(params, query, None, 1, schema, Some(import_session))
-                    .await
-                {
+            loop {
+                let outcome = match source.next_statement() {
+                    Ok(Some(query)) => {
+                        self.execute_query_in_session(
+                            params,
+                            &query,
+                            None,
+                            1,
+                            schema,
+                            Some(import_session),
+                        )
+                        .await
+                    }
+                    Ok(None) => break,
+                    Err(error) => Err(error),
+                };
+                let error = match outcome {
                     Ok((result, true)) => {
-                        applied.push(result);
+                        source.applied(result);
                         continue;
                     }
                     Ok((_, false)) => format!(
@@ -1363,7 +1389,7 @@ pub trait DatabaseDriver: Send + Sync {
             }
             self.execute_query_in_session(params, "COMMIT", None, 1, schema, Some(import_session))
                 .await?;
-            Ok(applied)
+            Ok(())
         }
         .await;
         self.release_session(&session).await;
@@ -1916,6 +1942,40 @@ pub trait DatabaseDriver: Send + Sync {
         params: &ConnectionParams,
         schema: Option<&str>,
     ) -> Result<HashMap<String, Vec<ForeignKey>>, String>;
+}
+
+/// The statements of one transaction, handed out one at a time.
+pub trait StatementSource: Send {
+    /// The next statement, or `None` to commit.
+    fn next_statement(&mut self) -> Result<Option<String>, String>;
+
+    /// Takes the result of the statement handed out last.
+    fn applied(&mut self, result: QueryResult);
+}
+
+/// A [`StatementSource`] over queries already in memory.
+pub(crate) struct QueryList<'a> {
+    queries: std::slice::Iter<'a, String>,
+    pub(crate) results: Vec<QueryResult>,
+}
+
+impl<'a> QueryList<'a> {
+    pub(crate) fn new(queries: &'a [String]) -> Self {
+        Self {
+            queries: queries.iter(),
+            results: Vec::with_capacity(queries.len()),
+        }
+    }
+}
+
+impl StatementSource for QueryList<'_> {
+    fn next_statement(&mut self) -> Result<Option<String>, String> {
+        Ok(self.queries.next().cloned())
+    }
+
+    fn applied(&mut self, result: QueryResult) {
+        self.results.push(result);
+    }
 }
 
 /// Spawns the held future when dropped, so it outlives a cancelled caller.
