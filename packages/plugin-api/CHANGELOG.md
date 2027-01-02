@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/TabularisDB/tabularis/compare/plugin-api-v0.5.0...plugin-api-v0.6.0) (2027-01-02)
+
+
+### Features
+
+* **plugins:** add column and grid-header decoration slots ([#2117](https://github.com/TabularisDB/tabularis/issues/2117)) ([c0bf805](https://github.com/TabularisDB/tabularis/commit/c0bf805da6927155dd96ddbc9717339033a080af))
+
 ## [0.5.0](https://github.com/TabularisDB/tabularis/compare/plugin-api-v0.4.0...plugin-api-v0.5.0) (2026-12-18)
 
 
