@@ -194,22 +194,36 @@ jobs:
           PACKAGES: ${{ needs.detect.outputs.packages }}
         run: |
           set -euo pipefail
-          echo "$PACKAGES" | jq -c '.[]' | while read -r pkg; do
+          # npm lists a new version up to a few minutes after accepting it, so
+          # wait for it. The deadline is shared: a version that never reached
+          # npm does not add its own wait for every other package.
+          deadline=$((SECONDS + 600))
+          untagged=0
+          while read -r pkg; do
             name=$(jq -r '.name' <<<"$pkg")
             version=$(jq -r '.version' <<<"$pkg")
             dir=$(jq -r '.dir' <<<"$pkg")
             component=$(basename "$dir")
             tag="$component-v$version"
 
-            if ! npm view "$name@$version" version >/dev/null 2>&1; then
-              echo "::warning::$name@$version is not on npm, not tagging"
-              continue
-            fi
+            until npm view "$name@$version" version >/dev/null 2>&1; do
+              if (( SECONDS >= deadline )); then
+                # Fail instead of warning: without the tag, the next release PR
+                # lists commits that are already released and can bump too far.
+                echo "::error::$name@$version is not on npm, $tag not created. Once it is on npm, re-run this failed job."
+                untagged=1
+                continue 2
+              fi
+              echo "$name@$version is not on npm yet, waiting"
+              sleep 15
+            done
 
             # The tag marks where release-please starts collecting commits for
             # the next release, so it goes on the commit that set the version,
             # not on HEAD (they differ when this runs from workflow_dispatch).
-            sha=$(git log -1 --format=%H -G'"version"' -- "$dir/package.json")
+            # --first-parent: for a release PR merged with a merge commit, that
+            # is the merge, not the older commit on the release branch.
+            sha=$(git log -1 --first-parent --format=%H -G'"version"' -- "$dir/package.json")
             if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
               echo "$tag already exists"
             else
@@ -226,7 +240,8 @@ jobs:
                 gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$number/labels" -f 'labels[]=autorelease: tagged' >/dev/null
                 echo "- marked #$number as tagged" >> "$GITHUB_STEP_SUMMARY"
               done
-          done
+          done < <(jq -c '.[]' <<<"$PACKAGES")
+          exit "$untagged"
 
   release-please:
     name: Update release PRs
