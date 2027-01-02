@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/TabularisDB/tabularis/compare/explain-v0.4.0...explain-v0.4.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **explain:** ignore React Flow's late onInit after the graph unmounts ([#2203](https://github.com/TabularisDB/tabularis/issues/2203)) ([0a9a1ef](https://github.com/TabularisDB/tabularis/commit/0a9a1efa91e275019dbec7346fa42172fabfcde9))
+
 ## [0.4.0](https://github.com/TabularisDB/tabularis/compare/explain-v0.3.1...explain-v0.4.0) (2026-12-18)
 
 
